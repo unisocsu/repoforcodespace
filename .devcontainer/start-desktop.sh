@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
 DISPLAY_NUM=":1"
 VNC_PORT="5901"
 WEB_PORT="6080"
 LOG_DIR="${HOME}/.cache/codespace-desktop"
 mkdir -p "$LOG_DIR"
+STARTUP_LOG="$LOG_DIR/startup.log"
+exec >>"$STARTUP_LOG" 2>&1
+
+echo "===== Desktop startup: $(date -Is) ====="
 
 # Ensure Chrome Remote Desktop launches the intended Hebrew XFCE session.
 cat > "${HOME}/.chrome-remote-desktop-session" <<'EOF'
@@ -16,17 +20,33 @@ exec /etc/X11/Xsession /usr/bin/xfce4-session
 EOF
 chmod +x "${HOME}/.chrome-remote-desktop-session"
 
-# Start system services needed by the desktop and Chrome Remote Desktop.
+# Start D-Bus first. Codespaces does not run systemd, so use the init scripts.
 if command -v service >/dev/null 2>&1; then
   sudo service dbus start || true
-  if command -v chrome-remote-desktop >/dev/null 2>&1 || [ -x /etc/init.d/chrome-remote-desktop ]; then
-    sudo service chrome-remote-desktop start || sudo service chrome-remote-desktop restart || true
+
+  # Wait briefly for the system bus socket before starting the CRD host.
+  for _ in $(seq 1 15); do
+    if [ -S /run/dbus/system_bus_socket ]; then
+      break
+    fi
+    sleep 1
+  done
+
+  if [ -x /etc/init.d/chrome-remote-desktop ]; then
+    if pgrep -af '/opt/google/chrome-remote-desktop/(user-session|chrome-remote-desktop-host)' >/dev/null 2>&1; then
+      echo "Chrome Remote Desktop host already has processes; not starting a duplicate."
+    else
+      sudo service chrome-remote-desktop start || {
+        echo "Initial Chrome Remote Desktop start failed; trying restart."
+        sudo service chrome-remote-desktop restart || true
+      }
+    fi
   else
-    echo "Chrome Remote Desktop service is not installed; continuing with the noVNC desktop."
+    echo "Chrome Remote Desktop init script not found."
   fi
 fi
 
-# Avoid launching duplicate desktop processes after a Codespace restart.
+# Keep the optional noVNC desktop available as before.
 if ! pgrep -f "Xvfb ${DISPLAY_NUM}" >/dev/null 2>&1; then
   nohup Xvfb "$DISPLAY_NUM" -screen 0 1440x900x24 -ac +extension GLX +render -noreset \
     >"$LOG_DIR/xvfb.log" 2>&1 &
@@ -52,4 +72,7 @@ if ! pgrep -f "websockify.*$WEB_PORT" >/dev/null 2>&1; then
     >"$LOG_DIR/websockify.log" 2>&1 &
 fi
 
-echo "Desktop startup requested. Open forwarded port $WEB_PORT and choose Connect."
+echo "Desktop startup commands completed: $(date -Is)"
+echo "Chrome Remote Desktop processes:"
+pgrep -af 'chrome-remote-desktop|Xorg|xfce4-session' || true
+echo "Open forwarded port $WEB_PORT for noVNC if needed."

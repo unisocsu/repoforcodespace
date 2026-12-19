@@ -7,6 +7,16 @@ WEB_PORT="6080"
 LOG_DIR="${HOME}/.cache/codespace-desktop"
 mkdir -p "$LOG_DIR"
 
+# Start system services needed by the desktop and Chrome Remote Desktop.
+if command -v service >/dev/null 2>&1; then
+  sudo service dbus start || true
+  if command -v chrome-remote-desktop >/dev/null 2>&1 || [ -x /etc/init.d/chrome-remote-desktop ]; then
+    sudo service chrome-remote-desktop start || sudo service chrome-remote-desktop restart || true
+  else
+    echo "Chrome Remote Desktop service is not installed; continuing with the noVNC desktop."
+  fi
+fi
+
 # Avoid launching duplicate desktop processes after a Codespace restart.
 if ! pgrep -f "Xvfb ${DISPLAY_NUM}" >/dev/null 2>&1; then
   nohup Xvfb "$DISPLAY_NUM" -screen 0 1440x900x24 -ac +extension GLX +render -noreset \

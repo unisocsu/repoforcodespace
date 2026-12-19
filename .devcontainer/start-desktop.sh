@@ -20,29 +20,21 @@ exec /etc/X11/Xsession /usr/bin/xfce4-session
 EOF
 chmod +x "${HOME}/.chrome-remote-desktop-session"
 
-# Start D-Bus first. Codespaces does not run systemd, so use the init scripts.
+# Start D-Bus, then restart the already-installed Chrome Remote Desktop host.
+# Do not install, upgrade, or replace Chrome Remote Desktop here.
 if command -v service >/dev/null 2>&1; then
   sudo service dbus start || true
 
-  # Wait briefly for the system bus socket before starting the CRD host.
   for _ in $(seq 1 15); do
-    if [ -S /run/dbus/system_bus_socket ]; then
-      break
-    fi
+    [ -S /run/dbus/system_bus_socket ] && break
     sleep 1
   done
 
   if [ -x /etc/init.d/chrome-remote-desktop ]; then
-    if pgrep -af '/opt/google/chrome-remote-desktop/(user-session|chrome-remote-desktop-host)' >/dev/null 2>&1; then
-      echo "Chrome Remote Desktop host already has processes; not starting a duplicate."
-    else
-      sudo service chrome-remote-desktop start || {
-        echo "Initial Chrome Remote Desktop start failed; trying restart."
-        sudo service chrome-remote-desktop restart || true
-      }
-    fi
+    echo "Restarting the existing Chrome Remote Desktop host..."
+    sudo service chrome-remote-desktop restart
   else
-    echo "Chrome Remote Desktop init script not found."
+    echo "ERROR: Chrome Remote Desktop init script not found; existing host package is unavailable."
   fi
 fi
 

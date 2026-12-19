@@ -7,6 +7,15 @@ WEB_PORT="6080"
 LOG_DIR="${HOME}/.cache/codespace-desktop"
 mkdir -p "$LOG_DIR"
 
+# Ensure Chrome Remote Desktop launches the intended Hebrew XFCE session.
+cat > "${HOME}/.chrome-remote-desktop-session" <<'EOF'
+#!/bin/sh
+export LANG=he_IL.UTF-8
+export LANGUAGE=he_IL:en
+exec /etc/X11/Xsession /usr/bin/xfce4-session
+EOF
+chmod +x "${HOME}/.chrome-remote-desktop-session"
+
 # Start system services needed by the desktop and Chrome Remote Desktop.
 if command -v service >/dev/null 2>&1; then
   sudo service dbus start || true

@@ -1,0 +1,70 @@
+name: Test Codespace SSH
+
+on:
+  workflow_dispatch:
+    inputs:
+      codespace_name:
+        description: "Codespace name to test"
+        required: true
+        type: string
+        default: "zany-spork-5vg6rx6r7j7p24gq9"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codespace-ssh-test-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  test-ssh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GH_CODESPACES_TOKEN }}
+      CODESPACE_NAME: ${{ inputs.codespace_name }}
+
+    steps:
+      - name: Validate authentication
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::error::Missing Actions secret GH_CODESPACES_TOKEN."
+            exit 1
+          fi
+          gh auth status
+          gh version
+
+      - name: Check Codespace state
+        id: state
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "/user/codespaces/$CODESPACE_NAME" --jq '"state=" + .state'
+          STATE="$(gh api "/user/codespaces/$CODESPACE_NAME" --jq '.state')"
+          echo "state=$STATE" >> "$GITHUB_OUTPUT"
+          if [[ "$STATE" != "Available" ]]; then
+            echo "::error::Codespace is not Available (current state: $STATE)."
+            exit 1
+          fi
+
+      - name: Test SSH connection
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Testing SSH to $CODESPACE_NAME from GitHub Actions runner..."
+          gh codespace ssh --codespace "$CODESPACE_NAME" -- "printf 'SSH_OK\\n'; hostname; id"
+          echo "::notice::SSH connection succeeded."
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Codespace SSH test"
+            echo
+            echo "- Codespace: $CODESPACE_NAME"
+            echo "- State before test: ${{ steps.state.outputs.state || 'not retrieved' }}"
+            echo "- Result: see step **Test SSH connection** above."
+          } >> "$GITHUB_STEP_SUMMARY"

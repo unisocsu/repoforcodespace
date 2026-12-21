@@ -1,0 +1,144 @@
+name: Rebuild Codespace Container
+
+on:
+  workflow_dispatch:
+    inputs:
+      codespace_name:
+        description: "Codespace name (leave empty to use the newest Codespace for this repository)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codespace-rebuild-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ secrets.GH_CODESPACES_TOKEN }}
+      REQUESTED_CODESPACE: ${{ inputs.codespace_name }}
+
+    steps:
+      - name: Validate tools and token
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::error::Missing repository Actions secret GH_CODESPACES_TOKEN."
+            exit 1
+          fi
+          command -v gh >/dev/null
+          command -v jq >/dev/null
+          gh auth status
+
+      - name: Find Codespace
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          NAME="$REQUESTED_CODESPACE"
+
+          if [[ -z "$NAME" ]]; then
+            NAME="$(
+              gh api "/user/codespaces?per_page=100" --paginate \
+                --jq '.codespaces[] | [.created_at, .name, .repository.full_name] | @tsv' \
+                | awk -F '\t' -v repo="$GITHUB_REPOSITORY" '$3 == repo { print $1 "\t" $2 }' \
+                | sort -r \
+                | head -n 1 \
+                | cut -f 2
+            )"
+          fi
+
+          if [[ -z "$NAME" ]]; then
+            echo "::error::No Codespace found for $GITHUB_REPOSITORY."
+            exit 1
+          fi
+
+          echo "Selected Codespace: $NAME"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure Codespace is running
+        shell: bash
+        env:
+          CODESPACE_NAME: ${{ steps.target.outputs.name }}
+        run: |
+          set -euo pipefail
+          STATE="$(gh api "/user/codespaces/$CODESPACE_NAME" --jq '.state')"
+          echo "Current state: $STATE"
+
+          if [[ "$STATE" == "Shutdown" ]]; then
+            echo "Starting Codespace before rebuilding..."
+            gh api --method POST "/user/codespaces/$CODESPACE_NAME/start" >/dev/null
+          elif [[ "$STATE" != "Available" ]]; then
+            echo "::error::Codespace is in state '$STATE'. Stop any active operation and run this workflow again."
+            exit 1
+          fi
+
+          for attempt in $(seq 1 180); do
+            STATE="$(gh api "/user/codespaces/$CODESPACE_NAME" --jq '.state')"
+            echo "State: $STATE ($attempt/180)"
+            if [[ "$STATE" == "Available" ]]; then
+              exit 0
+            fi
+            if [[ "$STATE" == "Failed" || "$STATE" == "Unavailable" || "$STATE" == "Deleted" ]]; then
+              echo "::error::Codespace could not start (state: $STATE)."
+              exit 1
+            fi
+            sleep 10
+          done
+
+          echo "::error::Timed out waiting for Codespace startup."
+          exit 1
+
+      - name: Run full container rebuild
+        shell: bash
+        env:
+          CODESPACE_NAME: ${{ steps.target.outputs.name }}
+        run: |
+          set -euo pipefail
+          echo "Starting full rebuild for $CODESPACE_NAME..."
+          # The CLI may ask for confirmation; provide an affirmative response non-interactively.
+          printf 'y\n' | gh codespace rebuild --full --codespace "$CODESPACE_NAME"
+
+      - name: Wait for rebuild to finish
+        shell: bash
+        env:
+          CODESPACE_NAME: ${{ steps.target.outputs.name }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 180); do
+            STATE="$(gh api "/user/codespaces/$CODESPACE_NAME" --jq '.state')"
+            echo "State: $STATE ($attempt/180)"
+            if [[ "$STATE" == "Available" ]]; then
+              echo "Rebuild completed successfully."
+              exit 0
+            fi
+            if [[ "$STATE" == "Failed" || "$STATE" == "Unavailable" || "$STATE" == "Deleted" ]]; then
+              echo "::error::Rebuild failed (state: $STATE). Check the Codespaces creation logs."
+              exit 1
+            fi
+            sleep 10
+          done
+
+          echo "::error::Timed out waiting for the rebuild to finish."
+          exit 1
+
+      - name: Summary
+        shell: bash
+        env:
+          CODESPACE_NAME: ${{ steps.target.outputs.name }}
+        run: |
+          {
+            echo "## Codespace rebuild completed"
+            echo
+            echo "- Repository: $GITHUB_REPOSITORY"
+            echo "- Codespace: $CODESPACE_NAME"
+            echo "- Rebuild type: Full"
+            echo
+            echo "Next, run **Start Codespace + Configure Chrome Remote Desktop**."
+          } >> "$GITHUB_STEP_SUMMARY"

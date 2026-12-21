@@ -1,0 +1,62 @@
+name: Stop Codespace
+
+on:
+  workflow_dispatch:
+    inputs:
+      codespace_name:
+        description: "Optional: exact Codespace name (leave empty to stop the newest Codespace for this repository)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  stop:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Stop Codespace
+        env:
+          GH_TOKEN: ${{ secrets.GH_CODESPACES_TOKEN }}
+          REQUESTED_CODESPACE: ${{ inputs.codespace_name }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::Missing repository secret GH_CODESPACES_TOKEN"
+            exit 1
+          fi
+
+          REPO="${GITHUB_REPOSITORY}"
+          OWNER="${REPO%%/*}"
+          REPO_NAME="${REPO#*/}"
+
+          if [ -n "${REQUESTED_CODESPACE}" ]; then
+            NAME="${REQUESTED_CODESPACE}"
+            echo "Stopping requested Codespace: ${NAME}"
+          else
+            echo "Finding the newest Codespace for ${REPO}..."
+            NAME="$(gh api --paginate "/user/codespaces?per_page=100" --jq ".codespaces[] | select(.repository.full_name == \"${REPO}\") | [.created_at, .name] | @tsv" | sort -r | head -n1 | cut -f2)"
+            if [ -z "${NAME}" ]; then
+              echo "::error::No Codespace found for ${REPO}"
+              exit 1
+            fi
+            echo "Found Codespace: ${NAME}"
+          fi
+
+          STATE="$(gh api "/user/codespaces/${NAME}" --jq '.state')"
+          echo "Current state: ${STATE}"
+
+          if [ "${STATE}" = "Shutdown" ]; then
+            echo "Codespace is already stopped."
+            exit 0
+          fi
+
+          if [ "${STATE}" != "Available" ]; then
+            echo "::error::Codespace is in state '${STATE}', not Available. No stop request sent."
+            exit 1
+          fi
+
+          gh api --method POST "/user/codespaces/${NAME}/stop"
+          echo "Stop request accepted for ${NAME}."
+          echo "The Codespace may take a short time to reach Shutdown."

@@ -1,0 +1,203 @@
+name: Start Codespace + Configure Chrome Remote Desktop
+
+on:
+  workflow_dispatch:
+    inputs:
+      crd_auth_code:
+        description: "Chrome Remote Desktop one-time authorization code (needed only on first setup)"
+        required: false
+        type: string
+      crd_pin:
+        description: "Chrome Remote Desktop PIN (needed only on first setup; at least 6 digits)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codespace-crd-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  start-and-configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ secrets.GH_CODESPACES_TOKEN }}
+      CRD_AUTH_CODE: ${{ inputs.crd_auth_code }}
+      CRD_PIN: ${{ inputs.crd_pin }}
+    steps:
+      - name: Mask dispatch inputs
+        shell: bash
+        run: |
+          [[ -z "$CRD_AUTH_CODE" ]] || echo "::add-mask::$CRD_AUTH_CODE"
+          [[ -z "$CRD_PIN" ]] || echo "::add-mask::$CRD_PIN"
+
+      - name: Validate credentials and tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::error::Add a fine-grained PAT as the repository Actions secret GH_CODESPACES_TOKEN."
+            exit 1
+          fi
+          command -v gh >/dev/null
+          command -v jq >/dev/null
+          gh auth status
+
+      - name: Find or create Codespace, then start it
+        id: codespace
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REPO="$GITHUB_REPOSITORY"
+          echo "Looking for an existing Codespace for $REPO..."
+
+          CODESPACE_NAME="$(
+            gh api "/user/codespaces?per_page=100" --paginate \
+              --jq '.codespaces[] | [.created_at, .name, .repository.full_name] | @tsv' \
+              | awk -F '\t' -v repo="$REPO" '$3 == repo { print $1 "\t" $2 }' \
+              | sort -r \
+              | head -n 1 \
+              | cut -f 2
+          )"
+
+          if [[ -z "$CODESPACE_NAME" ]]; then
+            echo "No Codespace found. Creating one from .devcontainer/devcontainer.json..."
+            REPO_ID="$(gh api "repos/$REPO" --jq '.id')"
+            DEFAULT_BRANCH="$(gh api "repos/$REPO" --jq '.default_branch')"
+
+            CODESPACE_NAME="$(
+              gh api /user/codespaces \
+                --method POST \
+                -F "repository_id=$REPO_ID" \
+                -F "ref=$DEFAULT_BRANCH" \
+                -F "devcontainer_path=.devcontainer/devcontainer.json" \
+                -F "display_name=Debian CRD Desktop" \
+                -F "idle_timeout_minutes=30" \
+                -F "retention_period_minutes=1440" \
+                --jq '.name'
+            )"
+            echo "Created Codespace: $CODESPACE_NAME"
+          else
+            echo "Found Codespace: $CODESPACE_NAME"
+          fi
+
+          STATE="$(gh api "/user/codespaces/$CODESPACE_NAME" --jq '.state')"
+          if [[ "$STATE" == "Shutdown" ]]; then
+            echo "Starting stopped Codespace..."
+            gh api --method POST "/user/codespaces/$CODESPACE_NAME/start" >/dev/null
+          elif [[ "$STATE" != "Available" && "$STATE" != "Starting" ]]; then
+            echo "::error::Codespace is in unexpected state: $STATE"
+            exit 1
+          fi
+
+          echo "Waiting for Codespace to become available..."
+          for attempt in $(seq 1 90); do
+            STATE="$(gh api "/user/codespaces/$CODESPACE_NAME" --jq '.state')"
+            echo "State: $STATE ($attempt/90)"
+            if [[ "$STATE" == "Available" ]]; then
+              break
+            fi
+            if [[ "$STATE" == "Shutdown" || "$STATE" == "Unavailable" ]]; then
+              echo "::error::Codespace failed to start (state: $STATE)."
+              exit 1
+            fi
+            sleep 10
+          done
+
+          if [[ "$STATE" != "Available" ]]; then
+            echo "::error::Timed out waiting for Codespace startup."
+            exit 1
+          fi
+
+          echo "name=$CODESPACE_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Install Chrome Remote Desktop and register host
+        shell: bash
+        env:
+          CODESPACE_NAME: ${{ steps.codespace.outputs.name }}
+        run: |
+          set -euo pipefail
+
+          # Send credentials over SSH stdin, not as command-line arguments.
+          {
+            printf '%s\n%s\n' "$CRD_AUTH_CODE" "$CRD_PIN"
+            cat <<'REMOTE_SCRIPT'
+          set -Eeuo pipefail
+          IFS= read -r AUTH_CODE
+          IFS= read -r PIN
+
+          if [[ "$(dpkg --print-architecture)" != "amd64" ]]; then
+            echo "Chrome Remote Desktop host package currently requires amd64."
+            exit 1
+          fi
+
+          if ! dpkg-query -W -f='${Status}' google-chrome-remote-desktop 2>/dev/null | grep -q "install ok installed"; then
+            echo "Installing Chrome Remote Desktop host package on Debian..."
+            sudo apt-get update
+            sudo apt-get install -y ca-certificates wget
+            wget -qO /tmp/chrome-remote-desktop_current_amd64.deb \
+              https://dl.google.com/linux/direct/chrome-remote-desktop_current_amd64.deb
+            sudo apt-get install -y /tmp/chrome-remote-desktop_current_amd64.deb
+            rm -f /tmp/chrome-remote-desktop_current_amd64.deb
+          else
+            echo "Chrome Remote Desktop package is already installed."
+          fi
+
+          mkdir -p "$HOME"
+          cat > "$HOME/.chrome-remote-desktop-session" <<'SESSION'
+          #!/bin/sh
+          export LANG=he_IL.UTF-8
+          export LANGUAGE=he_IL:en
+          exec /etc/X11/Xsession /usr/bin/xfce4-session
+          SESSION
+          chmod +x "$HOME/.chrome-remote-desktop-session"
+
+          HOST_CONFIG="$(find "$HOME/.config/chrome-remote-desktop" -maxdepth 1 -type f -name 'host#*.json' -print -quit 2>/dev/null || true)"
+
+          if [[ -z "$HOST_CONFIG" ]]; then
+            if [[ -z "$AUTH_CODE" || -z "$PIN" ]]; then
+              echo "First-time setup requires crd_auth_code and crd_pin workflow inputs."
+              exit 1
+            fi
+            if [[ ! "$PIN" =~ ^[0-9]{6,}$ ]]; then
+              echo "CRD PIN must contain at least 6 digits."
+              exit 1
+            fi
+
+            echo "Registering this Codespace as a Chrome Remote Desktop host..."
+            DISPLAY= /opt/google/chrome-remote-desktop/start-host \
+              --code="$AUTH_CODE" \
+              --redirect-url="https://remotedesktop.google.com/_/oauthredirect" \
+              --name="$(hostname)" \
+              --pin="$PIN"
+          else
+            echo "An existing Chrome Remote Desktop host configuration was found; keeping it."
+          fi
+
+          sudo service dbus start || true
+          sudo service chrome-remote-desktop restart || sudo service chrome-remote-desktop start
+
+          echo "Chrome Remote Desktop setup completed."
+          REMOTE_SCRIPT
+          } | gh codespace ssh -c "$CODESPACE_NAME" -- \
+            bash -c 'IFS= read -r AUTH_CODE; IFS= read -r PIN; export AUTH_CODE PIN; exec bash -s'
+
+      - name: Summary
+        shell: bash
+        env:
+          CODESPACE_NAME: ${{ steps.codespace.outputs.name }}
+        run: |
+          {
+            echo "## Codespace ready"
+            echo
+            echo "- Repository: $GITHUB_REPOSITORY"
+            echo "- Codespace: $CODESPACE_NAME"
+            echo "- Dev container: .devcontainer/devcontainer.json (Debian Bookworm)"
+            echo "- Chrome Remote Desktop: installation/registration step completed"
+            echo
+            echo "Open the Codespace from https://github.com/codespaces."
+          } >> "$GITHUB_STEP_SUMMARY"
